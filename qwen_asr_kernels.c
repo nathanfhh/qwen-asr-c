@@ -15,6 +15,8 @@
 #endif
 #ifdef __APPLE__
 #include <sys/sysctl.h>
+#elif defined(_WIN32)
+#include <windows.h>
 #else
 #include <unistd.h>
 #endif
@@ -123,6 +125,10 @@ int qwen_get_num_cpus(void) {
     size_t len = sizeof(n);
     sysctlbyname("hw.ncpu", &n, &len, NULL, 0);
     return n > 0 ? n : 1;
+#elif defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (int)si.dwNumberOfProcessors > 0 ? (int)si.dwNumberOfProcessors : 1;
 #else
     int n = (int)sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? n : 1;
