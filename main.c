@@ -63,7 +63,7 @@ static void usage(const char *prog) {
     fprintf(stderr, "                             segment/chunk (continuity bias; auto=yes for --stream)\n");
     fprintf(stderr, "  --skip-silence              Drop long silent spans before inference (off by default)\n");
     fprintf(stderr, "  --hotwords <file>          Text file with hotwords (one per line) for boosted recognition\n");
-    fprintf(stderr, "  --boost <float>            Hot-word boost strength (default: 3.0)\n");
+    fprintf(stderr, "  --boost <float>            Default hot-word boost strength (default: 10.0)\n");
     fprintf(stderr, "  --prompt <text>            System prompt for biasing (example: \"Preserve spelling: CPU, CUDA, PostgreSQL, Redis\")\n");
     fprintf(stderr, "  --language <lang>          Force output language via token conditioning\n");
     fprintf(stderr, "                             (usually auto-detected if omitted)\n");
@@ -91,7 +91,7 @@ int main(int argc, char **argv) {
     int skip_silence = 0;
     int emit_tokens = 1;
     const char *hotwords_file = NULL;
-    float hotword_boost = 3.0f;
+    float hotword_boost = 10.0f;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
@@ -233,7 +233,7 @@ int main(int argc, char **argv) {
         }
         fclose(f);
         if (n_words > 0) {
-            if (qwen_set_hotwords(ctx, (const char **)words, n_words, hotword_boost) != 0) {
+            if (qwen_set_hotwords(ctx, (const char **)words, n_words, NULL, hotword_boost) != 0) {
                 fprintf(stderr, "Failed to set hotwords\n");
             }
         }

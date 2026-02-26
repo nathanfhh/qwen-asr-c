@@ -558,21 +558,22 @@ static float dot_bf16_row(const float *x, const uint16_t *W_bf16,
 
 int qwen_argmax_matvec_bf16_boosted(const float *x, const uint16_t *W_bf16,
                                      int in_dim, int out_dim,
-                                     const int *boost_ids, int n_boost,
-                                     float boost_val) {
+                                     const int *boost_ids,
+                                     const float *boost_vals,
+                                     int n_boost) {
     /* Fast path: no boost tokens → use unboosted version */
-    if (n_boost <= 0 || !boost_ids)
+    if (n_boost <= 0 || !boost_ids || !boost_vals)
         return qwen_argmax_matvec_bf16(x, W_bf16, in_dim, out_dim);
 
     /* Get unboosted winner and its logit */
     int best = qwen_argmax_matvec_bf16(x, W_bf16, in_dim, out_dim);
     float best_logit = dot_bf16_row(x, W_bf16, in_dim, best);
 
-    /* Check each boost candidate: logit + boost vs current best */
+    /* Check each boost candidate: logit + per-candidate boost vs current best */
     for (int i = 0; i < n_boost; i++) {
         int tid = boost_ids[i];
         if (tid < 0 || tid >= out_dim || tid == best) continue;
-        float logit = dot_bf16_row(x, W_bf16, in_dim, tid) + boost_val;
+        float logit = dot_bf16_row(x, W_bf16, in_dim, tid) + boost_vals[i];
         if (logit > best_logit) {
             best_logit = logit;
             best = tid;

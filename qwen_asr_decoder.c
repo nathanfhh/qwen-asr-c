@@ -476,7 +476,7 @@ int qwen_decoder_forward(qwen_ctx_t *ctx, const float *input_embed) {
         return qwen_argmax_matvec_bf16_boosted(x, dec->tok_embeddings_bf16,
                                                 dim, cfg->vocab_size,
                                                 ctx->hotword_state.boost_ids,
-                                                ctx->hotword_state.n_boost_ids,
-                                                ctx->hotword_boost);
+                                                ctx->hotword_state.boost_vals,
+                                                ctx->hotword_state.n_boost_ids);
     return qwen_argmax_matvec_bf16(x, dec->tok_embeddings_bf16, dim, cfg->vocab_size);
 }
