@@ -62,6 +62,8 @@ static void usage(const char *prog) {
     fprintf(stderr, "  --past-text <yes|no|auto>  Reuse previously decoded text as context for the next\n");
     fprintf(stderr, "                             segment/chunk (continuity bias; auto=yes for --stream)\n");
     fprintf(stderr, "  --skip-silence              Drop long silent spans before inference (off by default)\n");
+    fprintf(stderr, "  --hotwords <file>          Text file with hotwords (one per line) for boosted recognition\n");
+    fprintf(stderr, "  --boost <float>            Hot-word boost strength (default: 3.0)\n");
     fprintf(stderr, "  --prompt <text>            System prompt for biasing (example: \"Preserve spelling: CPU, CUDA, PostgreSQL, Redis\")\n");
     fprintf(stderr, "  --language <lang>          Force output language via token conditioning\n");
     fprintf(stderr, "                             (usually auto-detected if omitted)\n");
@@ -88,6 +90,8 @@ int main(int argc, char **argv) {
     int past_text_conditioning_mode = -1; /* -1 auto, 0 off, 1 on */
     int skip_silence = 0;
     int emit_tokens = 1;
+    const char *hotwords_file = NULL;
+    float hotword_boost = 3.0f;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
@@ -117,6 +121,10 @@ int main(int argc, char **argv) {
             return 1;
         } else if (strcmp(argv[i], "--skip-silence") == 0) {
             skip_silence = 1;
+        } else if (strcmp(argv[i], "--hotwords") == 0 && i + 1 < argc) {
+            hotwords_file = argv[++i];
+        } else if (strcmp(argv[i], "--boost") == 0 && i + 1 < argc) {
+            hotword_boost = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) {
             prompt_text = argv[++i];
         } else if (strcmp(argv[i], "--language") == 0 && i + 1 < argc) {
@@ -198,6 +206,39 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Supported languages: %s\n", qwen_supported_languages_csv());
         qwen_free(ctx);
         return 1;
+    }
+
+    /* Load hotwords file if specified */
+    if (hotwords_file) {
+        FILE *f = fopen(hotwords_file, "r");
+        if (!f) {
+            fprintf(stderr, "Failed to open hotwords file: %s\n", hotwords_file);
+            qwen_free(ctx);
+            return 1;
+        }
+        char **words = NULL;
+        int n_words = 0, words_cap = 0;
+        char line[1024];
+        while (fgets(line, sizeof(line), f)) {
+            /* Strip trailing whitespace */
+            size_t len = strlen(line);
+            while (len > 0 && isspace((unsigned char)line[len - 1])) line[--len] = '\0';
+            /* Skip empty lines and comments */
+            if (len == 0 || line[0] == '#') continue;
+            if (n_words >= words_cap) {
+                words_cap = words_cap ? words_cap * 2 : 32;
+                words = (char **)realloc(words, words_cap * sizeof(char *));
+            }
+            words[n_words++] = strdup(line);
+        }
+        fclose(f);
+        if (n_words > 0) {
+            if (qwen_set_hotwords(ctx, (const char **)words, n_words, hotword_boost) != 0) {
+                fprintf(stderr, "Failed to set hotwords\n");
+            }
+        }
+        for (int i = 0; i < n_words; i++) free(words[i]);
+        free(words);
     }
 
     /* Stream tokens to stdout only in non-silent mode.

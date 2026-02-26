@@ -542,6 +542,45 @@ int qwen_argmax_matvec_bf16(const float *x, const uint16_t *W_bf16,
     return best;
 }
 
+/* Compute single bf16 row dot product: logit = x · W[row_id, :] */
+static float dot_bf16_row(const float *x, const uint16_t *W_bf16,
+                          int in_dim, int row_id) {
+    const uint16_t *w_row = W_bf16 + (size_t)row_id * in_dim;
+    float sum = 0.0f;
+    for (int k = 0; k < in_dim; k++) {
+        uint32_t f32_bits = ((uint32_t)w_row[k]) << 16;
+        float w_val;
+        memcpy(&w_val, &f32_bits, sizeof(float));
+        sum += w_val * x[k];
+    }
+    return sum;
+}
+
+int qwen_argmax_matvec_bf16_boosted(const float *x, const uint16_t *W_bf16,
+                                     int in_dim, int out_dim,
+                                     const int *boost_ids, int n_boost,
+                                     float boost_val) {
+    /* Fast path: no boost tokens → use unboosted version */
+    if (n_boost <= 0 || !boost_ids)
+        return qwen_argmax_matvec_bf16(x, W_bf16, in_dim, out_dim);
+
+    /* Get unboosted winner and its logit */
+    int best = qwen_argmax_matvec_bf16(x, W_bf16, in_dim, out_dim);
+    float best_logit = dot_bf16_row(x, W_bf16, in_dim, best);
+
+    /* Check each boost candidate: logit + boost vs current best */
+    for (int i = 0; i < n_boost; i++) {
+        int tid = boost_ids[i];
+        if (tid < 0 || tid >= out_dim || tid == best) continue;
+        float logit = dot_bf16_row(x, W_bf16, in_dim, tid) + boost_val;
+        if (logit > best_logit) {
+            best_logit = logit;
+            best = tid;
+        }
+    }
+    return best;
+}
+
 void qwen_matmul_t_bf16(float *C, const float *A, const uint16_t *B_bf16,
                          int M, int K, int N) {
     if (M == 1) {

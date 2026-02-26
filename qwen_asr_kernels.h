@@ -156,6 +156,14 @@ void qwen_apply_rope_neox(float *x, const float *cos_vals, const float *sin_vals
 int qwen_argmax_matvec_bf16(const float *x, const uint16_t *W_bf16,
                              int in_dim, int out_dim);
 
+/* Boosted argmax: same as above, but adds boost_val to the logit of each
+ * token in boost_ids before final comparison. boost_ids must be sorted.
+ * Falls back to unboosted path when n_boost == 0. */
+int qwen_argmax_matvec_bf16_boosted(const float *x, const uint16_t *W_bf16,
+                                     int in_dim, int out_dim,
+                                     const int *boost_ids, int n_boost,
+                                     float boost_val);
+
 /* ========================================================================
  * Threading
  * ======================================================================== */

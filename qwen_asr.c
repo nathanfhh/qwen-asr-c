@@ -119,6 +119,205 @@ int qwen_set_force_language(qwen_ctx_t *ctx, const char *language) {
 }
 
 /* ========================================================================
+ * Hot-Word Boosting
+ * ======================================================================== */
+
+static qwen_hw_trie_node_t *hw_trie_new_node(int token_id) {
+    qwen_hw_trie_node_t *n = (qwen_hw_trie_node_t *)calloc(1, sizeof(*n));
+    if (!n) return NULL;
+    n->token_id = token_id;
+    return n;
+}
+
+static void hw_trie_free(qwen_hw_trie_node_t *node) {
+    if (!node) return;
+    for (int i = 0; i < node->n_children; i++)
+        hw_trie_free(node->children[i]);
+    free(node->children);
+    free(node);
+}
+
+static qwen_hw_trie_node_t *hw_trie_find_child(qwen_hw_trie_node_t *node, int token_id) {
+    for (int i = 0; i < node->n_children; i++)
+        if (node->children[i]->token_id == token_id)
+            return node->children[i];
+    return NULL;
+}
+
+static qwen_hw_trie_node_t *hw_trie_add_child(qwen_hw_trie_node_t *node, int token_id) {
+    qwen_hw_trie_node_t *existing = hw_trie_find_child(node, token_id);
+    if (existing) return existing;
+
+    if (node->n_children >= node->children_cap) {
+        int new_cap = node->children_cap ? node->children_cap * 2 : 4;
+        qwen_hw_trie_node_t **tmp = (qwen_hw_trie_node_t **)realloc(
+            node->children, new_cap * sizeof(*tmp));
+        if (!tmp) return NULL;
+        node->children = tmp;
+        node->children_cap = new_cap;
+    }
+
+    qwen_hw_trie_node_t *child = hw_trie_new_node(token_id);
+    if (!child) return NULL;
+    node->children[node->n_children++] = child;
+    return child;
+}
+
+static void hw_trie_insert(qwen_hw_trie_node_t *root, const int *tokens, int n_tokens) {
+    qwen_hw_trie_node_t *cur = root;
+    for (int i = 0; i < n_tokens; i++) {
+        cur = hw_trie_add_child(cur, tokens[i]);
+        if (!cur) return;
+    }
+    cur->is_terminal = 1;
+}
+
+static void hw_state_reset(qwen_hw_state_t *st) {
+    st->n_cursors = 0;
+    st->n_boost_ids = 0;
+}
+
+static void hw_state_free(qwen_hw_state_t *st) {
+    free(st->cursors);
+    free(st->boost_ids);
+    memset(st, 0, sizeof(*st));
+}
+
+/* Collect all children token IDs from active cursors + root into boost_ids */
+static void hw_state_collect_boost(qwen_hw_state_t *st, qwen_hw_trie_node_t *root) {
+    st->n_boost_ids = 0;
+
+    /* Helper: add children of a node to boost set (deduplicated) */
+    #define ADD_CHILDREN(node) do { \
+        for (int _c = 0; _c < (node)->n_children; _c++) { \
+            int _tid = (node)->children[_c]->token_id; \
+            /* Check for duplicates (small set, linear scan is fine) */ \
+            int _dup = 0; \
+            for (int _d = 0; _d < st->n_boost_ids; _d++) \
+                if (st->boost_ids[_d] == _tid) { _dup = 1; break; } \
+            if (!_dup) { \
+                if (st->n_boost_ids >= st->boost_ids_cap) { \
+                    int _nc = st->boost_ids_cap ? st->boost_ids_cap * 2 : 64; \
+                    int *_tmp = (int *)realloc(st->boost_ids, _nc * sizeof(int)); \
+                    if (!_tmp) break; \
+                    st->boost_ids = _tmp; \
+                    st->boost_ids_cap = _nc; \
+                } \
+                st->boost_ids[st->n_boost_ids++] = _tid; \
+            } \
+        } \
+    } while (0)
+
+    /* Always boost first tokens of all hotwords (root's children) */
+    ADD_CHILDREN(root);
+
+    /* Plus continuations from active cursors */
+    for (int i = 0; i < st->n_cursors; i++)
+        ADD_CHILDREN(st->cursors[i]);
+
+    #undef ADD_CHILDREN
+}
+
+/* Advance trie cursors after generating a token */
+static void hw_state_advance(qwen_hw_state_t *st, qwen_hw_trie_node_t *root, int token) {
+    int write = 0;
+
+    /* Advance existing cursors */
+    for (int i = 0; i < st->n_cursors; i++) {
+        qwen_hw_trie_node_t *child = hw_trie_find_child(st->cursors[i], token);
+        if (child) {
+            st->cursors[write++] = child;
+        }
+    }
+
+    /* Start new match from root */
+    qwen_hw_trie_node_t *root_match = hw_trie_find_child(root, token);
+    if (root_match) {
+        /* Avoid duplicate if already in cursor list */
+        int dup = 0;
+        for (int i = 0; i < write; i++)
+            if (st->cursors[i] == root_match) { dup = 1; break; }
+        if (!dup) {
+            if (write >= st->cursors_cap) {
+                int new_cap = st->cursors_cap ? st->cursors_cap * 2 : 16;
+                qwen_hw_trie_node_t **tmp = (qwen_hw_trie_node_t **)realloc(
+                    st->cursors, new_cap * sizeof(*tmp));
+                if (tmp) {
+                    st->cursors = tmp;
+                    st->cursors_cap = new_cap;
+                }
+            }
+            if (write < st->cursors_cap) {
+                st->cursors[write++] = root_match;
+            }
+        }
+    }
+
+    st->n_cursors = write;
+}
+
+int qwen_set_hotwords(qwen_ctx_t *ctx, const char **words, int n_words, float boost) {
+    if (!ctx) return -1;
+
+    /* Clear existing */
+    qwen_clear_hotwords(ctx);
+
+    if (n_words <= 0 || !words) return 0;
+
+    /* Load tokenizer for encoding */
+    char vocab_path[1024];
+    snprintf(vocab_path, sizeof(vocab_path), "%s/vocab.json", ctx->model_dir);
+    qwen_tokenizer_t *tok = qwen_tokenizer_load(vocab_path);
+    if (!tok) return -1;
+
+    ctx->hotword_trie = hw_trie_new_node(-1); /* root */
+    if (!ctx->hotword_trie) {
+        qwen_tokenizer_free(tok);
+        return -1;
+    }
+    ctx->hotword_boost = boost;
+
+    int inserted = 0;
+    for (int i = 0; i < n_words; i++) {
+        if (!words[i] || words[i][0] == '\0') continue;
+        int n_tokens = 0;
+        int *tokens = qwen_tokenizer_encode(tok, words[i], &n_tokens);
+        if (tokens && n_tokens > 0) {
+            hw_trie_insert(ctx->hotword_trie, tokens, n_tokens);
+            inserted++;
+            if (qwen_verbose >= 2) {
+                fprintf(stderr, "  Hotword: \"%s\" -> %d tokens [", words[i], n_tokens);
+                for (int t = 0; t < n_tokens; t++)
+                    fprintf(stderr, "%s%d", t ? "," : "", tokens[t]);
+                fprintf(stderr, "]\n");
+            }
+        }
+        free(tokens);
+    }
+
+    qwen_tokenizer_free(tok);
+
+    if (inserted == 0) {
+        hw_trie_free(ctx->hotword_trie);
+        ctx->hotword_trie = NULL;
+        return 0;
+    }
+
+    if (qwen_verbose)
+        fprintf(stderr, "Hotwords: %d phrases loaded (boost=%.1f)\n", inserted, boost);
+
+    return 0;
+}
+
+void qwen_clear_hotwords(qwen_ctx_t *ctx) {
+    if (!ctx) return;
+    hw_trie_free(ctx->hotword_trie);
+    ctx->hotword_trie = NULL;
+    ctx->hotword_boost = 0;
+    hw_state_free(&ctx->hotword_state);
+}
+
+/* ========================================================================
  * Internal load functions (defined in encoder/decoder .c files)
  * ======================================================================== */
 
@@ -314,6 +513,10 @@ void qwen_free(qwen_ctx_t *ctx) {
     free(ctx->force_language);
     free(ctx->prompt_tokens);
     free(ctx->force_prompt_tokens);
+
+    /* Hot-word boosting */
+    hw_trie_free(ctx->hotword_trie);
+    hw_state_free(&ctx->hotword_state);
 
     /* Close safetensors */
     if (ctx->safetensors) {
@@ -721,6 +924,12 @@ static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
     /* If language is forced, <asr_text> is already part of prompt suffix. */
     int past_asr_text = (ctx->n_force_prompt_tokens > 0 || n_past_tokens > 0) ? 1 : 0;
 
+    /* Reset hotword trie state and collect initial boost set */
+    if (ctx->hotword_trie) {
+        hw_state_reset(&ctx->hotword_state);
+        hw_state_collect_boost(&ctx->hotword_state, ctx->hotword_trie);
+    }
+
     size_t text_cap = 4096;
     size_t text_len = 0;
     char *text = (char *)malloc(text_cap);
@@ -731,6 +940,12 @@ static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
 
         /* Check EOS */
         if (token == QWEN_TOKEN_ENDOFTEXT || token == QWEN_TOKEN_IM_END) break;
+
+        /* Advance hotword trie after each generated token */
+        if (ctx->hotword_trie) {
+            hw_state_advance(&ctx->hotword_state, ctx->hotword_trie, token);
+            hw_state_collect_boost(&ctx->hotword_state, ctx->hotword_trie);
+        }
 
         /* Track <asr_text> marker */
         if (token == QWEN_TOKEN_ASR_TEXT) {
@@ -1809,6 +2024,12 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
         t0 = get_time_ms();
         int n_generated = 0;
 
+        /* Reset hotword trie state for this chunk */
+        if (ctx->hotword_trie) {
+            hw_state_reset(&ctx->hotword_state);
+            hw_state_collect_boost(&ctx->hotword_state, ctx->hotword_trie);
+        }
+
         /* Collect ALL generated tokens (including language, <asr_text>, etc.) */
         int *chunk_tokens = (int *)malloc((size_t)max_new_tokens * sizeof(int));
         if (!chunk_tokens) {
@@ -1821,6 +2042,12 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
         while (n_generated < max_new_tokens) {
             n_generated++;
             if (token == QWEN_TOKEN_ENDOFTEXT || token == QWEN_TOKEN_IM_END) break;
+
+            /* Advance hotword trie */
+            if (ctx->hotword_trie) {
+                hw_state_advance(&ctx->hotword_state, ctx->hotword_trie, token);
+                hw_state_collect_boost(&ctx->hotword_state, ctx->hotword_trie);
+            }
 
             chunk_tokens[n_chunk_tokens++] = token;
 

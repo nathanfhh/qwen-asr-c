@@ -470,7 +470,13 @@ int qwen_decoder_forward(qwen_ctx_t *ctx, const float *input_embed) {
 
     ctx->kv_cache_len = pos + 1;
 
-    /* Final norm + streaming argmax (no logits buffer needed) */
+    /* Final norm + argmax (boosted if hotwords active) */
     qwen_rms_norm(x, x, dec->norm, 1, dim, eps);
+    if (ctx->hotword_trie && ctx->hotword_state.n_boost_ids > 0)
+        return qwen_argmax_matvec_bf16_boosted(x, dec->tok_embeddings_bf16,
+                                                dim, cfg->vocab_size,
+                                                ctx->hotword_state.boost_ids,
+                                                ctx->hotword_state.n_boost_ids,
+                                                ctx->hotword_boost);
     return qwen_argmax_matvec_bf16(x, dec->tok_embeddings_bf16, dim, cfg->vocab_size);
 }

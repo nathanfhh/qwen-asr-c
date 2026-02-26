@@ -164,6 +164,28 @@ typedef struct {
 } qwen_decoder_t;
 
 /* ========================================================================
+ * Hot-Word Boosting (prefix trie)
+ * ======================================================================== */
+
+typedef struct qwen_hw_trie_node {
+    int token_id;                        /* BPE token ID at this node (-1 for root) */
+    int is_terminal;                     /* 1 if a hotword ends here */
+    struct qwen_hw_trie_node **children;
+    int n_children;
+    int children_cap;
+} qwen_hw_trie_node_t;
+
+/* Active cursor tracking decode-time trie state */
+typedef struct {
+    qwen_hw_trie_node_t **cursors;       /* array of active trie node pointers */
+    int n_cursors;
+    int cursors_cap;
+    int *boost_ids;                      /* collected token IDs to boost next step */
+    int n_boost_ids;
+    int boost_ids_cap;
+} qwen_hw_state_t;
+
+/* ========================================================================
  * Token Callback (streaming output)
  * ======================================================================== */
 
@@ -225,6 +247,11 @@ typedef struct {
                                     * In segmented mode, this also enables boundary cleanup/post-processing. */
     int skip_silence;              /* 1=drop long silent spans before transcription */
 
+    /* Hot-word boosting */
+    qwen_hw_trie_node_t *hotword_trie;  /* root node, NULL if disabled */
+    float hotword_boost;                 /* logit boost factor (default 3.0) */
+    qwen_hw_state_t hotword_state;       /* decode-time trie cursor tracking */
+
     /* Optional prompt/language controls */
     char *prompt;                  /* system prompt text (UTF-8) */
     char *force_language;          /* normalized language name, or NULL */
@@ -279,6 +306,15 @@ int qwen_set_prompt(qwen_ctx_t *ctx, const char *prompt);
 /* Set optional forced language. Pass NULL or "" to clear.
  * Returns 0 on success, -1 if language is unsupported. */
 int qwen_set_force_language(qwen_ctx_t *ctx, const char *language);
+
+/* Set hot-word boosting list. Each word is tokenized via BPE and inserted
+ * into a prefix trie. During decoding, candidate tokens that continue a
+ * trie match receive a logit boost of 'boost' (typical: 2.0–5.0).
+ * Replaces any previous hotword list. Returns 0 on success. */
+int qwen_set_hotwords(qwen_ctx_t *ctx, const char **words, int n_words, float boost);
+
+/* Clear all hotwords and free trie. */
+void qwen_clear_hotwords(qwen_ctx_t *ctx);
 
 /* Comma-separated supported language names for --language. */
 const char *qwen_supported_languages_csv(void);
